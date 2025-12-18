@@ -1,0 +1,8 @@
+{
+  "port": 1901,
+  "companyApiUrls": [
+    "http://localhost:3156",
+    "https://administrator.lifetex.vn:316"
+  ],
+  "apiEndpoint": "/api/files/download"
+}
