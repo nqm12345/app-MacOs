@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -9,17 +10,21 @@ import (
 	"log"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
-	"sync"
+	"unicode/utf8"
 )
 
 // Config represents the application configuration
@@ -45,9 +50,14 @@ var config Config
 var httpClient *http.Client
 var pidFile string
 var fastestApiUrl string // Cache URL nhanh nhất
+var shutdownChan chan struct{} // Channel để shutdown server
+var server *http.Server // HTTP server instance
 var (
 	logBuffer []string
 	logMu     sync.Mutex
+	// Lưu filename gốc để đảm bảo PUT dùng đúng tên file (key = path không có filename)
+	originalFilenames = make(map[string]string)
+	filenameMu        sync.RWMutex
 )
 
 func main() {
@@ -76,21 +86,35 @@ func main() {
 	// Load config
 	loadConfig(configFile)
 
-	// Auto-configure Office for Mac
-	configureOfficeMac()
+	// Auto-configure Office for Mac (chỉ chạy trên macOS)
+	if runtime.GOOS == "darwin" {
+		configureOfficeMac()
+	}
 
-	// Setup auto-start (LaunchAgent)
-	setupAutoStart()
-
-	// Create HTTP client with TLS skip verify
+	// Create HTTP client với connection pooling tối ưu
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		// Connection pooling
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 10,
+		IdleConnTimeout:     90 * time.Second,
+		// Timeouts
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 	}
 	httpClient = &http.Client{
 		Transport: tr,
 		Timeout:   10 * time.Minute,
 	}
 
+	// Tạo channel để shutdown server
+	shutdownChan = make(chan struct{})
+	
 	// Setup signal handler for graceful shutdown
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -102,7 +126,12 @@ func main() {
 	// Tìm server nhanh nhất khi khởi động
 	findFastestServer()
 
-	// Start server
+	// Hiển thị thông báo khi khởi động (chỉ trên macOS)
+	if runtime.GOOS == "darwin" {
+		showNotification("ChinhSuaOffice", "✅ Đã khởi động thành công!\nServer đang chạy tại http://localhost:"+strconv.Itoa(config.Port))
+	}
+
+	// Start server (blocks until shutdown)
 	startServer()
 }
 
@@ -113,23 +142,35 @@ func isAlreadyRunning() bool {
 
 	data, err := os.ReadFile(pidFile)
 	if err != nil {
+		// Nếu không đọc được PID file, xóa nó và cho phép chạy
+		os.Remove(pidFile)
 		return false
 	}
 
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	if err != nil {
+		// Nếu PID không hợp lệ, xóa file và cho phép chạy
+		os.Remove(pidFile)
 		return false
 	}
 
 	// Check if process exists
 	process, err := os.FindProcess(pid)
 	if err != nil {
+		// Process không tồn tại, xóa PID file cũ
+		os.Remove(pidFile)
 		return false
 	}
 
 	// On Unix, FindProcess always succeeds, so we need to send signal 0 to check
 	err = process.Signal(syscall.Signal(0))
-	return err == nil
+	if err != nil {
+		// Process không còn chạy, xóa PID file cũ
+		os.Remove(pidFile)
+		return false
+	}
+	
+	return true
 }
 
 func writePidFile() {
@@ -200,7 +241,7 @@ func findFastestServer() {
 				results <- result{url: testUrl, err: err}
 				return
 			}
-			resp.Body.Close()
+			defer resp.Body.Close()
 			
 			results <- result{url: testUrl, latency: time.Since(start)}
 		}(url)
@@ -292,72 +333,6 @@ func configureOfficeMac() {
 	logMsg("   ✅ Cấu hình Office hoàn tất")
 }
 
-// setupAutoStart tạo LaunchAgent để app tự động chạy khi khởi động Mac
-func setupAutoStart() {
-	logMsg("🔧 Thiết lập auto-start...")
-
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		logMsg("   ⚠️  Không thể lấy home directory")
-		return
-	}
-
-	// LaunchAgents directory
-	launchDir := filepath.Join(homeDir, "Library", "LaunchAgents")
-	if err := os.MkdirAll(launchDir, 0755); err != nil {
-		logMsg("   ⚠️  Không thể tạo thư mục LaunchAgents")
-		return
-	}
-
-	// Get executable path
-	exePath, err := os.Executable()
-	if err != nil {
-		logMsg("   ⚠️  Không thể lấy đường dẫn app")
-		return
-	}
-
-	// LaunchAgent plist
-	plistPath := filepath.Join(launchDir, "com.lifetex.chinhsuaoffice.plist")
-
-	// Check if already exists
-	if _, err := os.Stat(plistPath); err == nil {
-		logMsg("   ✅ Auto-start đã được cấu hình")
-		return
-	}
-
-	plistContent := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>com.lifetex.chinhsuaoffice</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>%s</string>
-	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<dict>
-		<key>SuccessfulExit</key>
-		<false/>
-	</dict>
-	<key>StandardOutPath</key>
-	<string>%s/Library/Logs/ChinhSuaOffice.log</string>
-	<key>StandardErrorPath</key>
-	<string>%s/Library/Logs/ChinhSuaOffice.log</string>
-</dict>
-</plist>`, exePath, homeDir, homeDir)
-
-	if err := os.WriteFile(plistPath, []byte(plistContent), 0644); err != nil {
-		logMsg("   ⚠️  Không thể tạo LaunchAgent: " + err.Error())
-		return
-	}
-
-	logMsg("   ✅ Auto-start đã được thiết lập")
-	logMsg("   📌 App sẽ tự động chạy khi khởi động Mac")
-}
-
 func startServer() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handleRequest)
@@ -369,12 +344,16 @@ func startServer() {
 	logMsg(fmt.Sprintf("   http://localhost:%d/", config.Port))
 	logMsg(fmt.Sprintf("   http://127.0.0.1:%d/", config.Port))
 	fmt.Println()
-	logMsg("📌 Nhấn Ctrl+C để thoát")
+	logMsg("📌 Để tắt: Activity Monitor > ChinhSuaOffice > Quit")
 	fmt.Println()
 
 	// Start server
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	server = &http.Server{Addr: addr, Handler: mux}
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		logMsg("❌ Lỗi server: " + err.Error())
+		if runtime.GOOS == "darwin" {
+			showNotification("ChinhSuaOffice", "❌ Lỗi: "+err.Error())
+		}
 	}
 }
 
@@ -462,10 +441,31 @@ func handleFiles(w http.ResponseWriter, r *http.Request, path string) {
 	editFileId := getOrDefault(parts, 4, "")
 	filename := getOrDefault(parts, 5, "document.docx")
 
-	// URL decode filename
-	if decoded, err := url.PathUnescape(filename); err == nil {
-		filename = decoded
+	// URL decode filename và xử lý UTF-8 (giống Uri.UnescapeDataString của C#)
+	// Decode nhiều lần để xử lý trường hợp encode nhiều lần
+	for i := 0; i < 3; i++ {
+		// QueryUnescape decode cả + và %20
+		if decoded, err := url.QueryUnescape(filename); err == nil && decoded != filename {
+			filename = decoded
+			continue
+		}
+		// PathUnescape decode %20 nhưng không decode +
+		if decoded, err := url.PathUnescape(filename); err == nil && decoded != filename {
+			filename = decoded
+			continue
+		}
+		// Nếu không decode được nữa thì dừng
+		break
 	}
+	
+	// Thay thế + thành khoảng trắng (quan trọng - xử lý trường hợp + không được decode)
+	filename = strings.ReplaceAll(filename, "+", " ")
+	
+	// Đảm bảo filename là UTF-8 hợp lệ
+	filename = ensureUTF8(filename)
+	
+	// Log để debug
+	logMsg(fmt.Sprintf("   🔍 Filename sau decode: %s", filename))
 
 	switch r.Method {
 	case "GET":
@@ -518,16 +518,47 @@ func handleGet(w http.ResponseWriter, id, userId, objectType, objectId, editFile
 		return
 	}
 
+	// Ưu tiên lấy filename từ Content-Disposition header của API (nếu có)
+	actualFilename := filename
+	if contentDisposition := resp.Header.Get("Content-Disposition"); contentDisposition != "" {
+		// Parse Content-Disposition để lấy filename
+		// Format: attachment; filename="file.docx" hoặc inline; filename="file.docx"
+		if strings.Contains(contentDisposition, "filename=") {
+			parts := strings.Split(contentDisposition, "filename=")
+			if len(parts) > 1 {
+				serverFilename := strings.Trim(parts[1], `"`)
+				// Decode filename từ server
+				if decoded, err := url.QueryUnescape(serverFilename); err == nil {
+					serverFilename = decoded
+				}
+				if decoded, err := url.PathUnescape(serverFilename); err == nil {
+					serverFilename = decoded
+				}
+				serverFilename = strings.ReplaceAll(serverFilename, "+", " ")
+				if serverFilename != "" && serverFilename != "document.docx" {
+					actualFilename = serverFilename
+					logMsg(fmt.Sprintf("   📝 Dùng filename từ server: %s", actualFilename))
+				}
+			}
+		}
+	}
+
+	// Lưu filename gốc để đảm bảo PUT dùng đúng tên file
+	fileKey := fmt.Sprintf("%s/%s/%s/%s/%s", id, userId, objectType, objectId, editFileId)
+	filenameMu.Lock()
+	originalFilenames[fileKey] = actualFilename
+	filenameMu.Unlock()
+	logMsg(fmt.Sprintf("   💾 Lưu filename gốc: %s", actualFilename))
+
 	// Set response headers
-	w.Header().Set("Content-Type", getMimeType(filename))
+	w.Header().Set("Content-Type", getMimeType(actualFilename))
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "no-cache")
 	
-	// Encode filename UTF-8 cho tiếng Việt (RFC 5987)
-	ext := filepath.Ext(filename)
-	safeFilename := url.QueryEscape(filename)
-	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=\"document%s\"; filename*=UTF-8''%s", ext, safeFilename))
+	// Encode filename UTF-8 cho tiếng Việt (RFC 5987) - dùng PathEscape để không ra dấu '+'
+	safeFilename := url.PathEscape(actualFilename)
+	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=\"%s\"; filename*=UTF-8''%s", actualFilename, safeFilename))
 
 	w.Write(body)
 }
@@ -542,18 +573,28 @@ func handlePut(w http.ResponseWriter, r *http.Request, id, userId, objectType, o
 
 	logMsg(fmt.Sprintf("   📤 Nhận %d bytes từ Office", len(body)))
 
-	apiUrl := buildApiUrl(id, userId, objectType, objectId, editFileId, filename)
-	logMsg("   → PUT lên API...")
+	// Lấy filename gốc từ cache (đã lưu lúc GET) để đảm bảo không bị đổi tên
+	fileKey := fmt.Sprintf("%s/%s/%s/%s/%s", id, userId, objectType, objectId, editFileId)
+	originalFilename := filename
+	filenameMu.RLock()
+	if cachedFilename, exists := originalFilenames[fileKey]; exists {
+		originalFilename = cachedFilename
+		logMsg(fmt.Sprintf("   📝 Dùng filename gốc: %s (thay vì %s)", originalFilename, filename))
+	}
+	filenameMu.RUnlock()
+
+	apiUrl := buildApiUrl(id, userId, objectType, objectId, editFileId, originalFilename)
+	logMsg(fmt.Sprintf("   → PUT lên API với filename: %s", originalFilename))
 
 	// Create multipart form với UTF-8 filename
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
 	
-	// Encode filename UTF-8 cho tiếng Việt
-	encodedFilename := url.QueryEscape(filename)
+	// Encode filename UTF-8 cho tiếng Việt - dùng filename gốc, tránh '+'
+	encodedFilename := url.PathEscape(originalFilename)
 	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"; filename*=UTF-8''%s`, filename, encodedFilename))
-	h.Set("Content-Type", getMimeType(filename))
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"; filename*=UTF-8''%s`, originalFilename, encodedFilename))
+	h.Set("Content-Type", getMimeType(originalFilename))
 	
 	part, err := writer.CreatePart(h)
 	if err != nil {
@@ -562,6 +603,16 @@ func handlePut(w http.ResponseWriter, r *http.Request, id, userId, objectType, o
 		return
 	}
 	part.Write(body)
+	
+	// Thêm filename vào DTO body để BE nhận được tên file đúng (giống bản Windows)
+	// Thử nhiều field name phổ biến để tương thích với các DTO khác nhau
+	writer.WriteField("fileName", originalFilename)
+	writer.WriteField("file_name", originalFilename)
+	writer.WriteField("filename", originalFilename)
+	writer.WriteField("name", originalFilename)
+	
+	logMsg(fmt.Sprintf("   📋 Đã thêm filename vào DTO: %s", originalFilename))
+	
 	writer.Close()
 
 	req, err := http.NewRequest("PUT", apiUrl, &buf)
@@ -580,7 +631,11 @@ func handlePut(w http.ResponseWriter, r *http.Request, id, userId, objectType, o
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		logMsg(fmt.Sprintf("   ⚠️  Lỗi đọc response body: %s", err.Error()))
+		respBody = []byte{}
+	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		logMsg(fmt.Sprintf("   ✅ Upload thành công (status %d, %d bytes phản hồi)", resp.StatusCode, len(respBody)))
@@ -850,6 +905,22 @@ func getOrDefault(parts []string, index int, defaultValue string) string {
 	return defaultValue
 }
 
+// ensureUTF8 đảm bảo string là UTF-8 hợp lệ
+func ensureUTF8(s string) string {
+	// Dùng thư viện chuẩn của Go để kiểm tra UTF-8
+	if utf8.ValidString(s) {
+		return s
+	}
+	
+	// Thử decode từ Latin-1 (ISO-8859-1) sang UTF-8
+	var result strings.Builder
+	result.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		result.WriteRune(rune(s[i]))
+	}
+	return result.String()
+}
+
 func logMsg(msg string) {
 	timestamp := time.Now().Format("2006-01-02 15:04:05")
 	entry := fmt.Sprintf("[%s] %s", timestamp, msg)
@@ -878,8 +949,31 @@ func shutdown() {
 	fmt.Println()
 	logMsg("🛑 Đang tắt...")
 
+	// Hiển thị thông báo khi tắt (chỉ trên macOS)
+	if runtime.GOOS == "darwin" {
+		showNotification("ChinhSuaOffice", "🛑 Đã tắt server")
+	}
+
+	// Shutdown HTTP server
+	if server != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		server.Shutdown(ctx)
+	}
+
 	// Remove PID file
 	os.Remove(pidFile)
-
+	
 	os.Exit(0)
+}
+
+// showNotification hiển thị macOS notification
+func showNotification(title, message string) {
+	// Dùng osascript để hiển thị notification trên macOS
+	script := fmt.Sprintf(`display notification "%s" with title "%s"`, 
+		strings.ReplaceAll(message, `"`, `\"`), 
+		strings.ReplaceAll(title, `"`, `\"`))
+	
+	cmd := exec.Command("osascript", "-e", script)
+	cmd.Run() // Chạy ngầm, không cần đợi kết quả
 }

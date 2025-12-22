@@ -9,7 +9,7 @@ echo [1/4] Building for macOS Intel...
 set GOOS=darwin
 set GOARCH=amd64
 set CGO_ENABLED=0
-go build -ldflags="-s -w" -o build\macos-app\ChinhSuaOffice.app\Contents\MacOS\ChinhSuaOffice main.go
+go build -ldflags="-s -w" -o build\macos-app\ChinhSuaOffice.app\Contents\MacOS\ChinhSuaOffice.bin main.go
 
 :: Create Info.plist
 echo [2/4] Creating Info.plist...
@@ -37,66 +37,78 @@ echo     ^<string^>APPL^</string^>
 echo     ^<key^>LSMinimumSystemVersion^</key^>
 echo     ^<string^>10.13^</string^>
 echo     ^<key^>LSUIElement^</key^>
-echo     ^<true/^>
+echo     ^<false/^>
+echo     ^<key^>LSBackgroundOnly^</key^>
+echo     ^<false/^>
 echo     ^<key^>LSApplicationCategoryType^</key^>
 echo     ^<string^>public.app-category.productivity^</string^>
+echo     ^<key^>CFBundleIconFile^</key^>
+echo     ^<string^>AppIcon^</string^>
 echo ^</dict^>
 echo ^</plist^>
 ) > build\macos-app\ChinhSuaOffice.app\Contents\Info.plist
 
+:: Create launcher script (tự động xóa quarantine và chạy app)
+echo [3/5] Creating launcher script...
+copy launcher.sh build\macos-app\ChinhSuaOffice.app\Contents\MacOS\ChinhSuaOffice >nul 2>&1
+
 :: Create PkgInfo
-echo [3/4] Creating PkgInfo...
+echo [4/5] Creating PkgInfo...
 echo APPL????> build\macos-app\ChinhSuaOffice.app\Contents\PkgInfo
 
-:: Create install script
-echo [4/4] Creating install script...
-(
-echo #!/bin/bash
-echo echo "Installing ChinhSuaOffice..."
-echo.
-echo # Copy app to Applications
-echo cp -R "ChinhSuaOffice.app" /Applications/
-echo.
-echo # Create LaunchAgent for auto-start
-echo mkdir -p ~/Library/LaunchAgents
-echo cat ^> ~/Library/LaunchAgents/com.lifetex.chinhsuaoffice.plist ^<^< 'EOF'
-echo ^<?xml version="1.0" encoding="UTF-8"?^>
-echo ^<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"^>
-echo ^<plist version="1.0"^>
-echo ^<dict^>
-echo     ^<key^>Label^</key^>
-echo     ^<string^>com.lifetex.chinhsuaoffice^</string^>
-echo     ^<key^>ProgramArguments^</key^>
-echo     ^<array^>
-echo         ^<string^>/Applications/ChinhSuaOffice.app/Contents/MacOS/ChinhSuaOffice^</string^>
-echo     ^</array^>
-echo     ^<key^>RunAtLoad^</key^>
-echo     ^<true/^>
-echo     ^<key^>KeepAlive^</key^>
-echo     ^<true/^>
-echo ^</dict^>
-echo ^</plist^>
-echo EOF
-echo.
-echo # Load LaunchAgent
-echo launchctl load ~/Library/LaunchAgents/com.lifetex.chinhsuaoffice.plist
-echo.
-echo echo "Done! ChinhSuaOffice installed and will auto-start."
-echo echo "Opening app now..."
-echo open /Applications/ChinhSuaOffice.app
-) > build\macos-app\install.sh
+:: Copy install-and-fix.sh script
+echo [5/6] Copying install-and-fix.sh...
+if exist install-and-fix.sh (
+    copy install-and-fix.sh build\macos-app\ >nul 2>&1
+    echo   ✅ Copied install-and-fix.sh
+) else (
+    echo   ⚠️  install-and-fix.sh not found, skipping...
+)
+
+:: Copy config.json
+echo [6/7] Copying config.json...
+if exist config.json (
+    copy config.json build\macos-app\ChinhSuaOffice.app\Contents\MacOS\ >nul 2>&1
+    echo   ✅ Copied config.json
+) else (
+    echo   ⚠️  config.json not found, skipping...
+)
+
+:: Create tar.gz archive
+echo [7/7] Creating tar.gz archive...
+cd build\macos-app
+tar -czf ..\ChinhSuaOffice-macos.tar.gz * 2>nul
+if %ERRORLEVEL% EQU 0 (
+    cd ..\..
+    echo   ✅ Created ChinhSuaOffice-macos.tar.gz
+) else (
+    cd ..\..
+    echo   ⚠️  tar.exe not available, trying PowerShell...
+    powershell -Command "Compress-Archive -Path 'build\macos-app\*' -DestinationPath 'build\ChinhSuaOffice-macos.zip' -Force" >nul 2>&1
+    if exist build\ChinhSuaOffice-macos.zip (
+        echo   ✅ Created ChinhSuaOffice-macos.zip
+        echo   ⚠️  Note: Rename to .tar.gz on Mac or extract zip instead
+    ) else (
+        echo   ⚠️  Failed to create archive
+    )
+)
 
 echo.
 echo ========================================
 echo    Build complete!
 echo ========================================
 echo.
-echo Output: build\macos-app\
-echo    - ChinhSuaOffice.app  (Mac app bundle)
-echo    - install.sh          (Install script)
+echo Output files:
+if exist build\ChinhSuaOffice-macos.tar.gz (
+    echo    ✅ build\ChinhSuaOffice-macos.tar.gz  (Ready to use!)
+) else if exist build\ChinhSuaOffice-macos.zip (
+    echo    ✅ build\ChinhSuaOffice-macos.zip  (Rename to .tar.gz on Mac if needed)
+)
+echo    📁 build\macos-app\  (Source folder)
 echo.
-echo Copy both files to Mac, then run:
-echo    chmod +x install.sh
-echo    ./install.sh
+echo To use on Mac:
+echo    1. Copy ChinhSuaOffice-macos.tar.gz to Mac
+echo    2. Extract: tar -xzf ChinhSuaOffice-macos.tar.gz
+echo    3. Install: cd macos-app && chmod +x install-and-fix.sh && sudo ./install-and-fix.sh
 echo.
 pause
